@@ -1112,16 +1112,16 @@ TEST_F(Agx3bComputeOccupancySchedule, TextureComputeLiftsOccupancyTierOnAgx3b)
 
 TEST_F(Agx3bComputeOccupancySchedule, FragmentLiftsOccupancyTierOnAgx3b)
 {
-   /* A non-spilling fragment shader on AGX3B that lands within 16 halves of
-    * the next occupancy tier retries under remat_cap to reach that tier with
-    * zero scratch. */
+   /* A non-spilling fragment shader on AGX3B that lands above the flat
+    * 144-half residency ceiling (within 16 halves of it) retries under
+    * remat_cap to reach <= 144 halves (1024 threads) with zero scratch. */
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_FRAGMENT, &agx_nir_options, "agx3b_fs_tier_lift");
    nir_def *base_addr = agx_test_load_preamble(&b, 1, 64, 0);
    nir_def *count = agx_test_load_preamble(&b, 1, 32, 4);
 
    std::vector<nir_def *> live;
-   for (unsigned i = 0; i < 38; ++i) {
+   for (unsigned i = 0; i < 58; ++i) {
       nir_def *ld = nir_load_global(
          &b, 1, 32, nir_iadd_imm(&b, base_addr, 64 * i));
       nir_intrinsic_set_align(nir_def_as_intrinsic(ld), 4, 0);
@@ -1189,7 +1189,8 @@ TEST_F(Agx3bComputeOccupancySchedule, FragmentLiftsOccupancyTierOnAgx3b)
    EXPECT_EQ(part.info.stats.spills, 0u);
    EXPECT_EQ(part.info.stats.fills, 0u);
    EXPECT_EQ(part.info.scratch_size, 0u);
-   EXPECT_LE(part.info.nr_gprs, 104u);
+   EXPECT_LE(part.info.nr_gprs, AGX3B_FLAT_RESIDENCY_MAX);
+   EXPECT_EQ(part.info.stats.threads, 1024u);
    free(part.binary);
    ralloc_free(b.shader);
 }

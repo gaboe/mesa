@@ -57,6 +57,33 @@ agx_max_registers_for_occupancy(unsigned occupancy)
    return max_regs;
 }
 
+struct agx_occupancy
+agx_occupancy_for_device(const struct agx_device_key *dev, unsigned halfregs)
+{
+   struct agx_occupancy occ = agx_occupancy_for_register_count(halfregs);
+
+   if (dev && dev->encoding == AGX_ISA_ENCODING_AGX3B &&
+       halfregs <= AGX3B_FLAT_RESIDENCY_MAX) {
+      occ.max_registers = AGX3B_FLAT_RESIDENCY_MAX;
+      occ.max_threads = occupancies[0].max_threads;
+   }
+
+   return occ;
+}
+
+unsigned
+agx_max_registers_for_device_occupancy(const struct agx_device_key *dev,
+                                       unsigned occupancy)
+{
+   unsigned max_regs = agx_max_registers_for_occupancy(occupancy);
+
+   if (dev && dev->encoding == AGX_ISA_ENCODING_AGX3B &&
+       occupancy <= occupancies[0].max_threads)
+      max_regs = MAX2(max_regs, AGX3B_FLAT_RESIDENCY_MAX);
+
+   return max_regs;
+}
+
 unsigned
 agx_register_file_halves(const struct agx_device_key *dev)
 {

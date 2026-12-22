@@ -1026,8 +1026,21 @@ struct agx_occupancy {
    unsigned max_threads;
 };
 
+/* On AGX3B (Dynamic Caching), hardware allocates registers dynamically from
+ * the unified on-chip pool rather than declaring a static AGX2 register-file
+ * step. Model residency as flat at full thread capacity up to 144 halves
+ * (matching AGX_AGX3B_RT_REGISTER_BUDGET), while preserving the >144-half
+ * step-downs (160/184/192) so high-pressure shaders still benefit from
+ * register-pressure reduction.
+ */
+#define AGX3B_FLAT_RESIDENCY_MAX 144u
+
 struct agx_occupancy agx_occupancy_for_register_count(unsigned halfregs);
 unsigned agx_max_registers_for_occupancy(unsigned occupancy);
+struct agx_occupancy
+agx_occupancy_for_device(const struct agx_device_key *dev, unsigned halfregs);
+unsigned agx_max_registers_for_device_occupancy(const struct agx_device_key *dev,
+                                                unsigned occupancy);
 
 /* General half-registers one thread can allocate on this device, or 0 when
  * the encoding's register file is not known. */

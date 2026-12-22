@@ -5903,10 +5903,15 @@ TEST(M5CopySchedule, Agx3bOuterLoopAluSinkNonSpillingAndTrialGated)
       return changed && sunk_to_outer;
    };
 
-   /* Non-spilling AGX3B compute sitting at 106 halves (just above the 104-half
-    * 1024-thread occupancy tier): sinking derived0/derived1 drops peak <= 104h
-    * in the main pass. */
-   EXPECT_TRUE(run_case(23, false));
+   /* Non-spilling AGX3B compute sitting at 106 halves (inside the <= 144-half
+    * flat 1024-thread residency band): no occupancy gain is modeled below 144
+    * halves, so the main pass leaves derived0/derived1 unsunk. */
+   EXPECT_FALSE(run_case(23, false));
+
+   /* Non-spilling AGX3B compute sitting at 146 halves (just above the 144-half
+    * flat 1024-thread residency ceiling): sinking derived0/derived1 drops peak
+    * <= 144h in the main pass. */
+   EXPECT_TRUE(run_case(33, false));
 
    /* Spilling AGX3B compute (peak > 191h): gated off outside trial,
     * enabled inside the cost-model-gated split trial. */

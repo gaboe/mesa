@@ -1041,12 +1041,12 @@ build_agx3b_mid_high_occ_compute(bool add_blocking_barrier)
       txls[t] = &tex->def;
    }
 
-   /* Build a side-effect-free hot diamond where 48 32-bit values (96 halves)
-    * are live across an inner branch point, preventing local scheduling from
-    * collapsing live ranges while leaving the region barrier-free unless
-    * add_blocking_barrier is set. */
+   /* Build a side-effect-free hot diamond where 56 32-bit values (112 halves)
+    * are live across an inner branch point, placing the un-sunk shader above
+    * AGX3B's 144-half flat residency ceiling while leaving the region
+    * barrier-free unless add_blocking_barrier is set. */
    nir_push_if(&b, cond);
-   nir_def *vals[48];
+   nir_def *vals[56];
    for (unsigned i = 0; i < ARRAY_SIZE(vals); ++i) {
       nir_def *off = nir_iadd_imm(&b, x, i * 4);
       vals[i] = nir_load_agx(&b, 1, 32, ptr, off,
@@ -1102,14 +1102,13 @@ TEST(NirIntegerLICM, Agx3bMidHighGprOccTrialLiftsOccupancyTier)
    struct agx_shader_key opt_key = key;
    ASSERT_TRUE(agx_compile_shader_nir(opt_nir, &opt_key, &opt));
 
-   /* Control shader sits in the mid-high AGX3B GPR band (104 < g < 152) where
-    * the old >= 152 gate skipped trials; sinking the explicit-LOD txl fetches
-    * under the > 104 gate strictly reduces nr_gprs and lifts occupancy with
-    * zero spills. */
-   EXPECT_GT(ctrl.info.nr_gprs, 104u);
-   EXPECT_LT(ctrl.info.nr_gprs, 152u);
+   /* Control shader sits above AGX3B's 144-half flat residency ceiling;
+    * sinking the explicit-LOD txl fetches strictly reduces nr_gprs into
+    * <= 144 halves and lifts occupancy with zero spills. */
+   EXPECT_GT(ctrl.info.nr_gprs, AGX3B_FLAT_RESIDENCY_MAX);
    EXPECT_EQ(ctrl.info.stats.spills + ctrl.info.stats.fills, 0u);
    EXPECT_EQ(opt.info.stats.spills + opt.info.stats.fills, 0u);
+   EXPECT_LE(opt.info.nr_gprs, AGX3B_FLAT_RESIDENCY_MAX);
    EXPECT_LT(opt.info.nr_gprs, ctrl.info.nr_gprs);
    EXPECT_GT(opt.info.stats.threads, ctrl.info.stats.threads);
 

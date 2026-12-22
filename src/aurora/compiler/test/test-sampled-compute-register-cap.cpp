@@ -1995,6 +1995,161 @@ TEST(M5ComputeRegisterRetry, CrossArchAgx3bAgx3cAgx3dRtBudgetAndGen1Depth)
    glsl_type_singleton_decref();
 }
 
+TEST(SampledComputeRegisterCap, DeviceOccupancyFlatOnAgx3bUpTo144)
+{
+   /* Static table and non-AGX3B encodings keep the AGX2 occupancy steps. */
+   const enum agx_isa_encoding stepped[] = {
+      AGX_ISA_ENCODING_AGX2,
+      AGX_ISA_ENCODING_AGX3C,
+      AGX_ISA_ENCODING_AGX3D,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(stepped); ++i) {
+      agx_device_key dev = {};
+      dev.encoding = stepped[i];
+      EXPECT_EQ(agx_occupancy_for_device(&dev, 104).max_threads, 1024u);
+      EXPECT_EQ(agx_occupancy_for_device(&dev, 104).max_registers, 104u);
+      EXPECT_EQ(agx_occupancy_for_device(&dev, 112).max_threads, 896u);
+      EXPECT_EQ(agx_occupancy_for_device(&dev, 128).max_threads, 832u);
+      EXPECT_EQ(agx_occupancy_for_device(&dev, 136).max_threads, 768u);
+      EXPECT_EQ(agx_occupancy_for_device(&dev, 144).max_threads, 704u);
+      EXPECT_EQ(agx_occupancy_for_device(&dev, 160).max_threads, 640u);
+      EXPECT_EQ(agx_occupancy_for_device(&dev, 184).max_threads, 576u);
+      EXPECT_EQ(agx_max_registers_for_device_occupancy(&dev, 1024), 104u);
+      EXPECT_EQ(agx_max_registers_for_device_occupancy(&dev, 641), 144u);
+   }
+
+   /* AGX3B models flat 1024-thread residency through AGX3B_FLAT_RESIDENCY_MAX
+    * (144 halves) across all AGX3B chips, while keeping the >144-half steps
+    * (160/184/192) so high-pressure shaders still reduce register pressure. */
+   const enum agx_chip agx3b_chips[] = {
+      AGX_CHIP_G15S,
+      AGX_CHIP_G16G,
+      AGX_CHIP_G17P,
+   };
+   for (unsigned c = 0; c < ARRAY_SIZE(agx3b_chips); ++c) {
+      agx_device_key dev = {};
+      dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      dev.chip = agx3b_chips[c];
+
+      for (unsigned r : {0u, 64u, 104u, 112u, 128u, 131u, 136u, 144u}) {
+         const struct agx_occupancy occ = agx_occupancy_for_device(&dev, r);
+         EXPECT_EQ(occ.max_threads, 1024u) << "chip=" << dev.chip << " r=" << r;
+         EXPECT_EQ(occ.max_registers, AGX3B_FLAT_RESIDENCY_MAX)
+            << "chip=" << dev.chip << " r=" << r;
+      }
+
+      EXPECT_EQ(agx_occupancy_for_device(&dev, 145).max_threads, 640u);
+      EXPECT_EQ(agx_occupancy_for_device(&dev, 160).max_threads, 640u);
+      EXPECT_EQ(agx_occupancy_for_device(&dev, 160).max_registers, 160u);
+      EXPECT_EQ(agx_occupancy_for_device(&dev, 161).max_threads, 576u);
+      EXPECT_EQ(agx_occupancy_for_device(&dev, 184).max_threads, 576u);
+      EXPECT_EQ(agx_occupancy_for_device(&dev, 184).max_registers, 184u);
+      EXPECT_EQ(agx_occupancy_for_device(&dev, 185).max_threads, 512u);
+      EXPECT_EQ(agx_occupancy_for_device(&dev, 192).max_threads, 512u);
+
+      EXPECT_EQ(agx_max_registers_for_device_occupancy(&dev, 1024), 144u);
+      EXPECT_EQ(agx_max_registers_for_device_occupancy(&dev, 641), 144u);
+      EXPECT_EQ(agx_max_registers_for_device_occupancy(&dev, 640), 160u);
+      EXPECT_EQ(agx_max_registers_for_device_occupancy(&dev, 577), 160u);
+      EXPECT_EQ(agx_max_registers_for_device_occupancy(&dev, 576), 184u);
+      EXPECT_EQ(agx_max_registers_for_device_occupancy(&dev, 513), 184u);
+      EXPECT_EQ(agx_max_registers_for_device_occupancy(&dev, 512), 208u);
+   }
+}
+
+/* An AGX3B ray-traversal compute shader whose clean register footprint sits in
+ * (104, 144] halves must stay spill-free inside AGX_AGX3B_RT_REGISTER_BUDGET
+ * rather than being forced down to 104 halves with outer-loop static TPS
+ * spills to chase AGX2 occupancy steps. */
+TEST(M5ComputeRegisterRetry, Agx3bRtComputeIn105To144StaysSpillFree)
+{
+   glsl_type_singleton_init_or_ref();
+
+   const enum agx_chip agx3b_chips[] = {
+      AGX_CHIP_G15S,
+      AGX_CHIP_G16G,
+      AGX_CHIP_G17P,
+   };
+   for (unsigned c = 0; c < ARRAY_SIZE(agx3b_chips); ++c) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "agx3b_rt_105_144_no_spill");
+      b.shader->info.workgroup_size[0] = 64;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *base = nir_iadd_imm(&b, nir_u2u64(&b, nir_ishl_imm(&b, gid, 4)),
+                                   0x200000000ull);
+      nir_def *trip = nir_load_global(&b, 1, 32, base, .align_mul = 4);
+
+      /* 56 32-bit values (112 halves) carried live across a Gen1 ray-traversal
+       * loop: fits cleanly inside 144 halves (~124-136 halves) with zero spills,
+       * whereas forcing <= 104 halves requires spilling. */
+      nir_def *live[56];
+      for (unsigned i = 0; i < ARRAY_SIZE(live); ++i) {
+         live[i] = nir_load_global(&b, 1, 32,
+                                   nir_iadd_imm(&b, base, (i + 1u) * 4u),
+                                   .align_mul = 4);
+      }
+
+      nir_variable *acc_var =
+         nir_local_variable_create(b.impl, glsl_uint_type(), "acc");
+      nir_store_var(&b, acc_var, nir_imm_int(&b, 0), 1);
+      nir_variable *i_var =
+         nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+      nir_store_var(&b, i_var, nir_imm_int(&b, 0), 1);
+
+      nir_push_loop(&b);
+      {
+         nir_def *iv = nir_load_var(&b, i_var);
+         nir_push_if(&b, nir_uge(&b, iv, trip));
+         nir_jump(&b, nir_jump_break);
+         nir_pop_if(&b, NULL);
+
+         nir_intersect_ray_gen1_agx(&b, nir_imm_int64(&b, 1),
+                                    nir_load_preamble(&b, 1, 64, .base = 12),
+                                    nir_iadd(&b, gid, iv),
+                                    nir_imm_int(&b, 0), .base = 123);
+         nir_store_var(&b, acc_var,
+                       nir_iadd(&b, nir_load_var(&b, acc_var), iv), 1);
+         nir_store_var(&b, i_var, nir_iadd_imm(&b, iv, 1), 1);
+      }
+      nir_pop_loop(&b, NULL);
+
+      nir_def *sum = nir_load_var(&b, acc_var);
+      for (unsigned i = 0; i < ARRAY_SIZE(live); ++i)
+         sum = nir_iadd(&b, sum, live[i]);
+      nir_store_global(&b, sum, base, .write_mask = 1, .align_mul = 4);
+
+      agx_preprocess_nir(b.shader);
+
+      struct agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      key.dev.chip = agx3b_chips[c];
+      key.has_scratch = true;
+      key.max_scratch_B = 4096;
+      key.no_preamble = true;
+
+      struct agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part))
+         << agx_last_compile_refusal();
+      EXPECT_TRUE(part.info.uses_ray_traversal);
+      EXPECT_GT(part.info.nr_gprs, 104u) << "chip=" << key.dev.chip;
+      EXPECT_LE(part.info.nr_gprs, AGX3B_FLAT_RESIDENCY_MAX)
+         << "chip=" << key.dev.chip;
+      EXPECT_EQ(part.info.stats.threads, 1024u) << "chip=" << key.dev.chip;
+      EXPECT_EQ(part.info.ra_spill_ops, 0u) << "chip=" << key.dev.chip;
+      EXPECT_EQ(part.info.stats.spills, 0u) << "chip=" << key.dev.chip;
+      EXPECT_EQ(part.info.stats.fills, 0u) << "chip=" << key.dev.chip;
+      EXPECT_EQ(part.info.scratch_size, 0u) << "chip=" << key.dev.chip;
+
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+
+   glsl_type_singleton_decref();
+}
+
 /* Non-dense (loose) sampled AGX3C compute shaders with optional_spills retry
  * occupancy rematerialization at the next tier without pressure-first
  * scheduling, while optional_spills=false, G18G (emit_agx3d), and pure

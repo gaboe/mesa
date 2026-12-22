@@ -575,7 +575,8 @@ static signed ilp_block_ra_demand_live(agx_context *ctx, agx_block *block,
                                        BITSET_WORD *live);
 static signed ilp_block_ra_demand(agx_context *ctx, agx_block *block,
                                   const uint8_t *ra_size16, void *memctx);
-static signed agx_prev_occupancy_tier_max(signed peak);
+static signed agx_prev_occupancy_tier_max(const struct agx_device_key *dev,
+                                          signed peak);
 
 static uint64_t
 shader_ra_demand_upper_bound(const agx_context *ctx)
@@ -1386,7 +1387,8 @@ agx_pressure_schedule(agx_context *ctx)
                : (ra_spill_rescue
                      ? spill_budget
                      : ((prog_ra_peak > 104 && prog_ra_peak <= spill_budget)
-                           ? agx_prev_occupancy_tier_max(prog_ra_peak)
+                           ? agx_prev_occupancy_tier_max(
+                                ctx->key ? &ctx->key->dev : NULL, prog_ra_peak)
                            : 0));
          /* Leave 4 halves of RA/ILP headroom below the tier top so
           * agx_ilp_schedule keeps its strict step clamp armed instead of
@@ -5370,7 +5372,7 @@ agx_ilp_schedule(agx_context *ctx)
          program_peak + AGX_ILP_M5_OCCUPANCY_MARGIN);
       if (cur.max_registers < (unsigned)next_step_max_halves) {
          const struct agx_occupancy next =
-            agx_occupancy_for_register_count(cur.max_registers + 1);
+            agx_occupancy_for_device(&ctx->key->dev, cur.max_registers + 1);
          if (tpw && next.max_threads >= tpw) {
             next_step_cap =
                MIN2((signed)next.max_registers, next_step_max_halves) -
@@ -7810,21 +7812,25 @@ agx_hoist_loads(agx_context *ctx)
 }
 
 static signed
-agx_prev_occupancy_tier_max(signed peak)
+agx_prev_occupancy_tier_max(const struct agx_device_key *dev, signed peak)
 {
    if (peak <= 104)
       return 0;
 
    const unsigned capped = (unsigned)MIN2(peak, 256);
    const unsigned cur_threads =
-      agx_occupancy_for_register_count(capped).max_threads;
+      agx_occupancy_for_device(dev, capped).max_threads;
+   const unsigned max_threads = agx_occupancy_for_device(dev, 0).max_threads;
+   if (cur_threads >= max_threads)
+      return 0;
+
    for (unsigned r = capped; r > 104;) {
       r = r > 8 ? r - 8 : 104;
-      const struct agx_occupancy occ = agx_occupancy_for_register_count(r);
+      const struct agx_occupancy occ = agx_occupancy_for_device(dev, r);
       if (occ.max_threads > cur_threads)
          return (signed)occ.max_registers;
    }
-   return 104;
+   return (signed)agx_max_registers_for_device_occupancy(dev, max_threads);
 }
 
 static bool
@@ -8638,7 +8644,10 @@ agx_remat_high_pressure_chains(agx_context *ctx)
                targets[nr_targets++] = spill_budget;
             }
          } else if (prog_ra_peak > 104) {
-            const signed raw_target = agx_prev_occupancy_tier_max(prog_ra_peak);
+            const struct agx_device_key *dev =
+               ctx->key ? &ctx->key->dev : NULL;
+            const signed raw_target =
+               agx_prev_occupancy_tier_max(dev, prog_ra_peak);
             if (raw_target > 0 && prog_ra_peak - raw_target <= 24) {
                bool ra_remat_already_reaches = false;
                if (!has_loop && !ctx->key->is_helper) {
@@ -8687,7 +8696,7 @@ agx_remat_high_pressure_chains(agx_context *ctx)
                    * raw_target. */
                   if (prog_ra_peak - raw_target <= 6 && raw_target > 104) {
                      const signed deeper =
-                        agx_prev_occupancy_tier_max(raw_target);
+                        agx_prev_occupancy_tier_max(dev, raw_target);
                      if (deeper > 0 && prog_ra_peak - deeper <= 24)
                         targets[nr_targets++] = deeper;
                   }
