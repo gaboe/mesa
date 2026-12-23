@@ -123,6 +123,15 @@ static const struct draw draws[] = {
    {"clear of target 7 at 4x", 4, 0x80, 0x00, false, false},
    {"clear of target 7 at 4x with depth", 4, 0x80, 0x00, false, true},
    {"blend of target 7 at 4x with depth", 4, 0x80, 0x00, true, true},
+   {"blend of targets 1 and 7 at 4x", 4, 0x82, 0x00, true, false},
+   {"blend of targets 0, 3 and 7 at 4x", 4, 0x89, 0x00, true, false},
+   {"blend of targets 0, 3 and 7 at 4x with depth", 4, 0x89, 0x00, true, true},
+   {"blend at 4x, target 1 masked", 4, 0xff, 0x02, true, false},
+   {"blend at 8x", 8, 0xff, 0x00, true, false},
+   {"blend of targets 1 and 7 at 8x", 8, 0x82, 0x00, true, false},
+   {"blend of targets 0, 3 and 7 at 8x", 8, 0x89, 0x00, true, false},
+   {"blend of targets 0, 3 and 7 at 8x with depth", 8, 0x89, 0x00, true, true},
+   {"blend at 8x, target 1 masked", 8, 0xff, 0x02, true, false},
 };
 
 /* The limits of hk_tilebuffer_layout(). */
@@ -659,13 +668,16 @@ test_draws(enum agx_chip chip, const char *name, const struct framebuffer *fb)
 
    for (unsigned i = 0; i < ARRAY_SIZE(draws); ++i) {
       const struct draw *d = &draws[i];
+      if (d->samples > 4 && !agx_chip_g17_m5(chip))
+         continue;
+
       struct agx_tilebuffer_layout tib = layout_for(
          chip, formats, ARRAY_SIZE(formats), d->samples, fb->layered);
 
       uint8_t spilled = 0;
       for (unsigned rt = 0; rt < ARRAY_SIZE(formats); ++rt)
          spilled |= tib.spilled[rt] ? BITFIELD_BIT(rt) : 0;
-      /* The 2x and 4x draws are here for the interlock of a spilled target.
+      /* The multisample draws are here for the interlock of a spilled target.
        * Without one, the driver also moves the depth writes of all samples
        * ahead of the first tile access, which this test does not. */
       if (d->samples > 1 && !spilled)
@@ -700,6 +712,16 @@ test_draws(enum agx_chip chip, const char *name, const struct framebuffer *fb)
          tile_classes = PAIR0 << (2 * (rt < 3 ? rt : 0));
       }
 
+      /* A multisample epilog with a spilled target stores all resident targets,
+       * and holds all of their pairs from the first access on. */
+      if (agx_chip_agx3_path(chip) && !agx_chip_is_agx3d(chip) &&
+          d->samples > 1) {
+         const unsigned count = 8 - util_bitcount(spilled);
+         tile_classes = 0;
+         for (unsigned pair = 0; pair < MIN2(count, 3); ++pair)
+            tile_classes |= PAIR0 << (2 * pair);
+      }
+
       /* G18G also ends a depth write, and every 2x and 4x fragment, with the
        * final release. */
       const struct order o = check_part(
@@ -719,7 +741,7 @@ test_draws(enum agx_chip chip, const char *name, const struct framebuffer *fb)
       if (o.ok &&
           (d->samples == 1 ? o.depths != d->write_z : !o.depths != !d->write_z))
          fail(chip_name, d->name, "does not write its depth");
-      /* At 2x and 4x, an epilog may store back the targets it leaves alone. */
+      /* A multisample epilog may store back the targets it leaves alone. */
       if (o.ok && ((resident & ~d->masked)
                       ? !o.tile_ops
                       : !resident && o.tile_ops && d->samples == 1))

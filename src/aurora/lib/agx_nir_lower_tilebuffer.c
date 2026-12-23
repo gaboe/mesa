@@ -600,6 +600,31 @@ pass(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    return true;
 }
 
+/* Where to access a target at `offset_B` in the tile, such that the program
+ * accesses its targets in descending order, as a G17P or M5 epilog with spilled
+ * targets does (agx_nir_fs_epilog_native). The compiler cannot always restore
+ * that order: a tile load can follow a coverage read that has to stay in its
+ * place.
+ */
+static nir_cursor
+descending_tile_cursor(nir_function_impl *impl, unsigned offset_B)
+{
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if ((intr->intrinsic == nir_intrinsic_load_local_pixel_agx ||
+              intr->intrinsic == nir_intrinsic_store_local_pixel_agx) &&
+             nir_intrinsic_base(intr) < offset_B)
+            return nir_before_instr(instr);
+      }
+   }
+
+   return nir_after_impl(impl);
+}
+
 bool
 agx_nir_lower_tilebuffer_with_conversions_info(
    nir_shader *shader, struct agx_tilebuffer_layout *tib, uint8_t *colormasks,
@@ -683,7 +708,11 @@ agx_nir_lower_tilebuffer_with_conversions_info(
       if (preserve_zero_mask && exists && !written && !tib->spilled[i] &&
           (ctx.outputs_written == 0 || emrt_multisample)) {
          nir_function_impl *impl = nir_shader_get_entrypoint(shader);
-         nir_builder b = nir_builder_at(nir_after_impl(impl));
+         /* G18G's samples load their targets in any order. */
+         nir_builder b = nir_builder_at(
+            emrt_multisample && !ms_whole_sample
+               ? descending_tile_cursor(impl, agx_tilebuffer_offset_B(tib, i))
+               : nir_after_impl(impl));
          enum pipe_format logical = tib->logical_format[i];
          const bool raw_r11g11b10 =
             (lower_r11g11b10 &&
