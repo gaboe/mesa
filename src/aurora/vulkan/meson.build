@@ -309,7 +309,8 @@ if with_tests
         idep_vulkan_runtime_headers, idep_vulkan_util_headers,
       ],
       link_with : [libasahi_lib, libasahi_compiler, libasahi_layout]),
-    suite : ['asahi'])
+    suite : ['asahi'],
+    timeout : 120)
 
   test('hk_memory_budget', executable('hk_memory_budget_test',
     files('tests/test-hk-memory-budget.c', 'hk_memory_budget.c'),

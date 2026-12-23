@@ -28,6 +28,12 @@
  *
  * M5 epilogs whose targets all fit in the tile are checked at several samples
  * too: a depth or stencil write must not change the class pairs they name.
+ *
+ * Sample shading with many targets has its main part and its epilog in one
+ * program. That program must wait for the class pairs of all targets in the
+ * tile before the first of them is accessed, hold them until its final
+ * release, and name all of them for the state loader. The compiler must refuse
+ * a program for which it cannot.
  */
 
 #include <stdio.h>
@@ -169,10 +175,9 @@ layout_for(enum agx_chip chip, const enum pipe_format *formats, unsigned count,
       formats, count, samples, layered, 0, 0, 0, 0);
 }
 
-static bool
-compile_epilog(enum agx_chip chip, const struct draw *d,
-               const struct agx_tilebuffer_layout *tib,
-               struct agx_shader_part *part)
+static struct agx_fs_epilog_key
+epilog_key(enum agx_chip chip, const struct draw *d,
+           const struct agx_tilebuffer_layout *tib)
 {
    const bool agx3 = agx_chip_agx3_path(chip);
    const bool agx3d = agx_chip_is_agx3d(chip);
@@ -215,6 +220,33 @@ compile_epilog(enum agx_chip chip, const struct draw *d,
       key.blend.rt[rt].mode = agx_pack_blend_standard(
          PIPE_BLEND_ADD, src, dst, PIPE_BLEND_ADD, src, dst);
    }
+   return key;
+}
+
+/* The targets in the tile choose their class pairs by their order in it. */
+static void
+set_tile_partitions(struct agx_shader_key *key,
+                    const struct agx_tilebuffer_layout *tib)
+{
+   unsigned count = 0;
+   for (unsigned rt = 0; rt < ARRAY_SIZE(tib->logical_format); ++rt) {
+      if (tib->logical_format[rt] != PIPE_FORMAT_NONE && !tib->spilled[rt]) {
+         BITSET_SET(key->g17p_tile_partitions, tib->_offset_B[rt]);
+         count++;
+      }
+   }
+   if (count < 2)
+      BITSET_ZERO(key->g17p_tile_partitions);
+}
+
+static bool
+compile_epilog(enum agx_chip chip, const struct draw *d,
+               const struct agx_tilebuffer_layout *tib,
+               struct agx_shader_part *part)
+{
+   const bool agx3 = agx_chip_agx3_path(chip);
+   const bool agx3d = agx_chip_is_agx3d(chip);
+   const struct agx_fs_epilog_key key = epilog_key(chip, d, tib);
 
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_FRAGMENT, &agx_nir_options, "spilled epilog");
@@ -239,17 +271,8 @@ compile_epilog(enum agx_chip chip, const struct draw *d,
       .g18_native_mixed = key.g18_native_mixed,
    };
    agx_device_key_set_target(&shader_key.dev, chip);
-   if (agx3) {
-      unsigned count = 0;
-      for (unsigned rt = 0; rt < ARRAY_SIZE(tib->logical_format); ++rt) {
-         if (tib->logical_format[rt] != PIPE_FORMAT_NONE && !tib->spilled[rt]) {
-            BITSET_SET(shader_key.g17p_tile_partitions, tib->_offset_B[rt]);
-            count++;
-         }
-      }
-      if (count < 2)
-         BITSET_ZERO(shader_key.g17p_tile_partitions);
-   }
+   if (agx3)
+      set_tile_partitions(&shader_key, tib);
 
    memset(part, 0, sizeof(*part));
    const bool ok = agx_compile_shader_nir(b.shader, &shader_key, part);
@@ -865,6 +888,221 @@ test_multisample_exports(enum agx_chip chip, const char *chip_name)
    }
 }
 
+/* The main part of a sample-shaded draw. */
+enum main_shape {
+   MAIN_STRAIGHT,
+   MAIN_BRANCH,    /* its colours come from an if */
+   MAIN_WRITES,    /* writes a buffer in the if, too */
+   MAIN_INTERLOCK, /* and that is a critical section */
+   NUM_MAIN_SHAPES,
+};
+
+enum repeat {
+   /* All samples of the main part, then all samples of the epilog, as the
+    * driver does (hk_g17p_inline_epilog_part()). */
+   REPEAT_PARTS,
+   /* Main part and epilog of one sample, then of the next. */
+   REPEAT_PROGRAM,
+};
+
+/* Compile a sample-shaded main part and its epilog as one program. */
+static bool
+compile_inline(enum agx_chip chip, const struct draw *d,
+               const struct agx_tilebuffer_layout *tib, enum main_shape shape,
+               enum repeat repeat, struct agx_shader_part *part)
+{
+   struct agx_fs_epilog_key ekey = epilog_key(chip, d, tib);
+   if (!ekey.blend_constant_base)
+      ekey.blend_constant_base = 36;
+
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "sample shading");
+   nir_def *id = nir_u2f32(&b, nir_load_sample_id(&b));
+   nir_def *in = nir_fadd(&b, nir_load_preamble(&b, 4, 32, .base = 48), id);
+   nir_def *value = in;
+   if (shape != MAIN_STRAIGHT) {
+      nir_push_if(&b, nir_flt(&b, nir_channel(&b, in, 0),
+                              nir_load_preamble(&b, 1, 32, .base = 56)));
+      value = nir_fsqrt(&b, in);
+      if (shape == MAIN_WRITES || shape == MAIN_INTERLOCK) {
+         nir_def *address = nir_load_preamble(&b, 1, 64, .base = 60);
+         nir_store_global(&b, value, address);
+      }
+      nir_pop_if(&b, NULL);
+      value = nir_if_phi(&b, value, in);
+   }
+   if (shape == MAIN_INTERLOCK)
+      nir_end_invocation_interlock(&b);
+   u_foreach_bit(rt, d->written) {
+      nir_export_agx(&b, nir_fadd_imm(&b, value, rt),
+                     .base = AGX_ABI_FOUT_COLOUR(rt));
+   }
+   if (d->write_z) {
+      /* The epilog reads both. */
+      nir_export_agx(&b, nir_channel(&b, value, 1), .base = AGX_ABI_FOUT_Z);
+      nir_export_agx(&b, nir_imm_intN_t(&b, 0, 16), .base = AGX_ABI_FOUT_S);
+   }
+   if (shape == MAIN_INTERLOCK) {
+      nir_builder start = nir_builder_at(nir_before_impl(b.impl));
+      nir_begin_invocation_interlock(&start);
+   }
+   b.shader->info.fs.uses_sample_shading = true;
+   agx_preprocess_nir(b.shader);
+   /* Only now, for this would add the late depth test of the API. */
+   b.shader->info.writes_memory =
+      shape == MAIN_WRITES || shape == MAIN_INTERLOCK;
+
+   nir_builder e = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "colour epilog");
+   if (repeat == REPEAT_PARTS) {
+      agx_nir_unroll_g17p_sample_shading(b.shader, &ekey.link, d->samples);
+      agx_nir_fs_epilog_g17p(&e, &ekey);
+   } else {
+      struct agx_fs_epilog_key pixel = ekey;
+      pixel.link.sample_shading = false;
+      pixel.defer_monolithic_msaa = true;
+      agx_nir_fs_epilog(&e, &pixel);
+   }
+   agx_preprocess_nir(e.shader);
+   const bool one_program = agx_nir_inline_fs_epilog(b.shader, e.shader);
+   ralloc_free(e.shader);
+   if (!one_program) {
+      fprintf(stderr, "the epilog does not match the exports\n");
+      ralloc_free(b.shader);
+      return false;
+   }
+
+   if (repeat == REPEAT_PROGRAM) {
+      struct agx_g17p_colour_layout layout;
+      agx_g17p_colour_layout_init(&layout, ekey.link.loc_written,
+                                  ekey.link.size_32, ekey.link.colour_comps,
+                                  ekey.link.packed_colour);
+      NIR_PASS(_, b.shader, agx_nir_lower_to_per_sample);
+      NIR_PASS(_, b.shader, agx_nir_unroll_g17p_samples_layout, d->samples,
+               &layout);
+   }
+   bool progress;
+   do {
+      progress = false;
+      NIR_PASS(progress, b.shader, nir_opt_constant_folding);
+      NIR_PASS(progress, b.shader, nir_opt_algebraic);
+      NIR_PASS(progress, b.shader, nir_opt_dce);
+   } while (progress);
+   NIR_PASS(_, b.shader, agx_nir_lower_g17p_tile_samples, d->samples);
+   b.shader->info.fs.uses_sample_shading = false;
+
+   struct agx_shader_key key = {
+      .no_preamble = true,
+      .reserved_preamble = 64,
+      .fs.nr_samples = d->samples,
+      .fs.generated_blend = true,
+      .fs.unrolled_samples = repeat == REPEAT_PARTS,
+      .g17p_emrt = ekey.native_spills,
+   };
+   agx_device_key_set_target(&key.dev, chip);
+   set_tile_partitions(&key, tib);
+
+   memset(part, 0, sizeof(*part));
+   const bool ok = agx_compile_shader_nir(b.shader, &key, part);
+   ralloc_free(b.shader);
+   return ok;
+}
+
+/* The state loader releases the class pairs that a program does not name, and
+ * M5 takes one that names none for one that writes no colour. So a program must
+ * name the pair of every target that it accesses, and hold it. */
+static void
+test_inline_epilogs(enum agx_chip chip, const char *chip_name)
+{
+   static const struct {
+      const char *name;
+      enum pipe_format format;
+      unsigned count;
+   } targets[] = {
+      {"1 RGBA8", PIPE_FORMAT_R8G8B8A8_UNORM, 1},
+      {"3 RGBA8", PIPE_FORMAT_R8G8B8A8_UNORM, 3},
+      {"8 RGBA8", PIPE_FORMAT_R8G8B8A8_UNORM, 8},
+      {"4 RGBA16F", PIPE_FORMAT_R16G16B16A16_FLOAT, 4},
+      {"8 RGBA32F", PIPE_FORMAT_R32G32B32A32_FLOAT, 8},
+   };
+   static const char *const shapes[] = {"straight", "branch", "writes",
+                                        "interlock"};
+   const bool m5 = agx_chip_g17_m5(chip);
+
+   for (unsigned samples = m5 ? 2 : 4; samples <= (m5 ? 8 : 4); samples *= 2) {
+      for (unsigned t = 0; t < ARRAY_SIZE(targets); ++t) {
+         enum pipe_format rts[8] = {PIPE_FORMAT_NONE};
+         for (unsigned rt = 0; rt < targets[t].count; ++rt)
+            rts[rt] = targets[t].format;
+         const struct agx_tilebuffer_layout tib =
+            layout_for(chip, rts, ARRAY_SIZE(rts), samples, false);
+         unsigned resident = 0, pairs = 0;
+         for (unsigned rt = 0; rt < targets[t].count; ++rt) {
+            if (!tib.spilled[rt]) {
+               pairs |= BITFIELD_BIT(resident < 3 ? resident : 0);
+               resident++;
+            }
+         }
+         unsigned classes = 0;
+         u_foreach_bit(pair, pairs)
+            classes |= PAIR0 << (2 * pair);
+
+         for (unsigned i = 0; i < NUM_MAIN_SHAPES * 2 * 2; ++i) {
+            const enum main_shape shape = i / 4;
+            char name[96];
+            struct draw d = {
+               .name = name,
+               .samples = samples,
+               .written = BITFIELD_MASK(targets[t].count),
+               .blend = i & 1,
+               .write_z = i & 2,
+               .sample_shading = true,
+            };
+            snprintf(name, sizeof(name), "one program, %s at %ux, %s%s%s",
+                     targets[t].name, samples, shapes[shape],
+                     d.blend ? ", blend" : "", d.write_z ? ", depth" : "");
+
+            struct agx_shader_part part;
+            unsigned kept = 0;
+            if (!compile_inline(chip, &d, &tib, shape, REPEAT_PARTS, &part)) {
+               fail(chip_name, name, agx_last_compile_refusal());
+               continue;
+            }
+            if (!linked_classes(chip, &part, NULL, &kept))
+               fail(chip_name, name, "does not link");
+            if (part.info.agx3_colour_link.colour_classes != pairs ||
+                (kept & pairs) != pairs)
+               fail(chip_name, name, "does not name the pair of each target");
+
+            /* Only a lone blended target splits its pair. */
+            const bool holds_all = resident > 1 || !d.blend ||
+                                   shape == MAIN_INTERLOCK;
+            const struct order o =
+               check_part(chip_name, name, chip, &part,
+                          (struct expect){
+                             .kept = kept,
+                             .load_classes = holds_all ? classes : 0,
+                             .tile_classes = holds_all ? classes : 0,
+                          });
+            if (o.ok && o.tile_ops < resident * samples * (1 + d.blend))
+               fail(chip_name, name, "lost tile accesses");
+            free(part.binary);
+
+            /* With the samples of main part and epilog interleaved, one
+             * sample's colours are behind the control flow of the next, where
+             * the compiler has no order for several targets. */
+            if (resident > 1 && shape == MAIN_BRANCH &&
+                compile_inline(chip, &d, &tib, shape, REPEAT_PROGRAM, &part)) {
+               if (part.info.agx3_colour_link.colour_classes != pairs)
+                  fail(chip_name, name,
+                       "compiles without the class pair of each target");
+               free(part.binary);
+            }
+         }
+      }
+   }
+}
+
 /* Where an application's program has its interlock. */
 enum flow {
    FLOW_TOP,       /* outside control flow */
@@ -1166,6 +1404,8 @@ main(void)
          test_application_interlock(chips[i].chip, chips[i].name);
       if (agx_chip_g17_m5(chips[i].chip))
          test_multisample_exports(chips[i].chip, chips[i].name);
+      if (agx_chip_g17_m5(chips[i].chip) || chips[i].chip == AGX_CHIP_G17P)
+         test_inline_epilogs(chips[i].chip, chips[i].name);
    }
    glsl_type_singleton_decref();
 
