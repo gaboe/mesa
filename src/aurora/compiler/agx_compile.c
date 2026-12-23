@@ -20815,12 +20815,15 @@ agx3_order_g17p_mrt_tile_ops_strict(agx_context *ctx)
              * An interlock in one program with its epilog is the exception.
              * Its wait is ahead of the tail, runs on every path and covers
              * all targets until the final release, so these loads, which are
-             * per sample and stay in place, have none of their own. The API
-             * puts the critical section before the depth write, so class 1 is
-             * always taken inside it. That cannot deadlock: a wait is only
-             * for older fragments of the pixel, and those never wait for this
-             * one. The depth test still begins ahead of the first load, as a
-             * depth wait behind a load is refused above. */
+             * per sample and stay in place, have none of their own.
+             *
+             * The API puts the critical section before the depth write, so
+             * class 1 is taken with the colour classes held. The program does
+             * so once: behind the interlock's wait, ahead of the first tile
+             * access (a depth wait behind a load is refused above), and for
+             * all samples. An epilog that hung had one coverage update per
+             * sample, each of which took class 1 again between the colours of
+             * the samples (hk_get_prolog_epilog_locked()). */
             if (!first_wait && !(inline_epilog && ctx->any_interlock))
                return false;
             if (load_count >= ARRAY_SIZE(loads) || I->nr_dests != 1 ||
