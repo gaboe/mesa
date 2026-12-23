@@ -1,0 +1,7 @@
+g17s 8 f2 t8 c4 m8 s0 st1
+g17s 8 f2 t8 c4 m8 s1 st1
+g17s 8 f2 t8 c4 m1 s1 st1
+g17s 8 f2 t8 c4 m0 s0 st1
+g17s 8 f0 t8 c4 m8 s0 st1
+g17s 8 f1 t6 c4 m1 s1 st2
+g17s 4 f2 t8 c4 m8 s0 st1
