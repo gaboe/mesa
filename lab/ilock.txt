@@ -1,0 +1,20 @@
+g15s|4|RGBA32F targets, interlock|
+g15s|4|RGBA16F targets, interlock|
+g15s|4|RGBA8 targets, interlock|
+g15s|4|RGBA32F and RG32F targets, interlock|
+g16g|4|RGBA32F targets, interlock|
+g16g|4|RGBA16F targets, interlock|
+g16g|4|RGBA8 targets, interlock|
+g16g|4|RGBA32F and RG32F targets, interlock|
+g17p|4|RGBA32F targets, interlock|
+g17p|4|RGBA16F targets, interlock|
+g17p|4|RGBA8 targets, interlock|
+g17p|4|RGBA32F and RG32F targets, interlock|
+g17s|4|RGBA32F targets, interlock|
+g17s|4|RGBA16F targets, interlock|
+g17s|4|RGBA8 targets, interlock|
+g17s|4|RGBA32F and RG32F targets, interlock|
+g17s|8|RGBA32F targets, interlock|
+g17s|8|RGBA16F targets, interlock|
+g17s|8|RGBA8 targets, interlock|
+g17s|8|RGBA32F and RG32F targets, interlock|

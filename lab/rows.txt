@@ -1,0 +1,23 @@
+g18g|4|8 RGBA32F targets, last one|
+g18g|4|7 RGBA32F targets, blend, depth, stencil|may-refuse
+g15s|4|RGBA32F targets|
+g15s|4|RGBA16F targets|
+g15s|4|RGBA8 targets|
+g15s|4|RGBA32F and RG32F targets|
+g16g|4|RGBA32F targets|
+g16g|4|RGBA16F targets|
+g16g|4|RGBA8 targets|
+g16g|4|RGBA32F and RG32F targets|
+g17p|4|RGBA32F targets|
+g17p|4|RGBA16F targets|
+g17p|4|RGBA8 targets|
+g17p|4|RGBA32F and RG32F targets|
+g17s|4|RGBA32F targets|
+g17s|4|RGBA16F targets|
+g17s|4|RGBA8 targets|
+g17s|4|RGBA32F and RG32F targets|
+g17s|8|RGBA32F targets|
+g17s|8|RGBA16F targets|
+g17s|8|RGBA8 targets|
+g17s|8|RGBA32F and RG32F targets|
+g18g|4|RG32F targets, writes, sample discard, early tests|
