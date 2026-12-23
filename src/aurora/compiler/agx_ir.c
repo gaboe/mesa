@@ -46,19 +46,19 @@ agx_negate_src_index(agx_instr *I)
 agx_block *
 agx_reconverged_mrt_tail(agx_context *ctx)
 {
-   const bool samples_2_4 =
-      ctx->key->fs.nr_samples == 2 || ctx->key->fs.nr_samples == 4;
-   /* AGX3C without the G18G layer writes depth or stencil alone, at two to
-    * eight samples, in a loop over the covered samples. */
+   /* AGX3C without the G18G layer has eight samples, too, and writes depth or
+    * stencil alone in a loop over the covered samples. */
    const bool covered_loops =
       ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
       !agx_is_g18g(&ctx->key->dev);
-   const bool multisample_epilog = ctx->key->secondary &&
-      (samples_2_4 || (covered_loops && ctx->key->fs.nr_samples == 8));
+   const bool epilog_samples =
+      ctx->key->fs.nr_samples == 2 || ctx->key->fs.nr_samples == 4 ||
+      (covered_loops && ctx->key->fs.nr_samples == 8);
+   const bool multisample_epilog = ctx->key->secondary && epilog_samples;
    /* The same epilog in one program with its main part. It is sample-shaded,
     * so it writes depth once per sample and has no such loop. */
    const bool inline_multisample_epilog =
-      agx_fs_inlines_unrolled_epilog(ctx->key) && samples_2_4;
+      agx_fs_inlines_unrolled_epilog(ctx->key) && epilog_samples;
    const bool unrolled_epilog = multisample_epilog || inline_multisample_epilog;
    /* On AGX3B such an epilog tests each sample right before it accesses that
     * sample's colour (agx_nir_hoist_g17p_zs_writes), in one transaction of

@@ -13593,9 +13593,7 @@ hk_g17p_mono_resolve_exports(nir_shader *nir)
 {
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
    nir_metadata_require(impl, nir_metadata_dominance);
-   /* An unrolled main exports more than the register file holds: up to four
-    * samples of 64 halves of colour here, and their depth and stencil. */
-   nir_scalar slot[320];
+   nir_scalar slot[AGX_G17P_MAX_SAMPLE_EXPORTS];
    uint8_t slot_bits[ARRAY_SIZE(slot)] = {0};
 
    nir_foreach_block(block, impl) {
@@ -14581,12 +14579,6 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
       return NULL;
    const unsigned samples = hk_inline_blend_samples(
       shader->g17p_mono_key.fs.nr_samples, ekey->nr_samples);
-   /* Sample shading may only have this program. The main then either has its
-    * copy per sample already, and the epilog gets its own as for a split
-    * program, or is unrolled below together with the epilog. */
-   const bool unrolled_samples = required &&
-                                 shader->info.fs.inline_samples_unrolled;
-   const bool inline_samples = required && !unrolled_samples;
    const bool agx2 =
       agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX2;
    if (uniform_blend && !hk_uniform_blend_key(ekey))
@@ -14676,13 +14668,8 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
     * without deserializing or re-running late NIR optimization passes. */
    eb = nir_builder_init_simple_shader(0, &agx_nir_options, NULL);
    struct agx_fs_epilog_result epilog_res = {0};
-   if (inline_samples) {
-      struct agx_fs_epilog_key pixel = *ekey;
-      pixel.link.sample_shading = false;
-      pixel.defer_monolithic_msaa = true;
-      agx_nir_fs_epilog_ex(&eb, &pixel, &epilog_res);
-   } else if (agx_chip_is_agx3d(dev->dev.chip) &&
-              (ekey->nr_samples == 2 || ekey->nr_samples == 4)) {
+   if (agx_chip_is_agx3d(dev->dev.chip) &&
+       (ekey->nr_samples == 2 || ekey->nr_samples == 4)) {
       build_g18_msaa4_fs_epilog_ex(&eb, ekey, &epilog_res);
    } else if (uniform_blend ||
               (agx_chip_hal300_path(dev->dev.chip) &&
@@ -14792,9 +14779,6 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
       impl = nir_shader_get_entrypoint(nir);
    }
 
-   if (inline_samples)
-      agx_nir_lower_sample_exports_to_end(nir);
-
    if (simple_epilog) {
       NIR_PASS(_, eb.shader, nir_lower_alu_to_scalar, NULL, NULL);
       NIR_PASS(_, eb.shader, nir_lower_load_const_to_scalar);
@@ -14802,15 +14786,14 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
       eb.shader->info.io_lowered = true;
    } else {
       agx_preprocess_nir(eb.shader);
-      if (!inline_samples && !uniform_blend && !ekey->link.sample_shading &&
+      if (!uniform_blend && !ekey->link.sample_shading &&
           (hk_g17p_count_intrinsics(eb.shader, nir_intrinsic_store_zs_agx) > 1 ||
            hk_g17p_count_intrinsics(eb.shader, nir_intrinsic_sample_mask_agx) > 1))
          NIR_PASS(_, eb.shader, agx_nir_hoist_g17p_zs_writes);
-      if (!inline_samples && !uniform_blend &&
-          !agx_chip_is_agx3d(dev->dev.chip) &&
+      if (!uniform_blend && !agx_chip_is_agx3d(dev->dev.chip) &&
           (!agx_chip_g17_m5(dev->dev.chip) || ekey->nr_samples > 1))
          NIR_PASS(_, eb.shader, agx_nir_lower_g17p_tile_samples, ekey->nr_samples);
-      else if (unrolled_samples && agx_chip_is_agx3d(dev->dev.chip))
+      else if (required && agx_chip_is_agx3d(dev->dev.chip))
          NIR_PASS(_, eb.shader, agx_nir_lower_g18_tile_samples, ekey->nr_samples);
    }
 
@@ -14915,7 +14898,7 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
     * empty, and only AGX3B encodes such an access. Drop it, as for a sample that
     * the API's mask excludes. G18G has to keep it, which the compiler does
     * (agx_nir_lower_g18_unrolled_tile_samples()). */
-   if (unrolled_samples && !agx_chip_is_agx3d(dev->dev.chip)) {
+   if (required && !agx_chip_is_agx3d(dev->dev.chip)) {
       bool progress;
       do {
          progress = false;
@@ -14945,32 +14928,13 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
    bool early_z_candidate = false, early_z_hoisted = false;
    unsigned early_z_slice = 0, early_z_total = 0, early_z_tex = 0;
    const char *early_z_skip_why = NULL;
-   if (agx_chip_native_agx3(dev->dev.chip) && !inline_samples &&
-       !uniform_blend && samples == 1 && !ekey->blend.alpha_to_coverage &&
+   if (agx_chip_native_agx3(dev->dev.chip) && !uniform_blend &&
+       samples == 1 && !ekey->blend.alpha_to_coverage &&
        ekey->link.write_z && !ekey->link.write_s) {
       early_z_candidate = true;
       early_z_hoisted = hk_g17p_hoist_early_depth_write(
          nir, &early_z_slice, &early_z_total, &early_z_tex, &early_z_skip_why);
    }
-   if (inline_samples) {
-      struct agx_g17p_colour_layout layout;
-      agx_g17p_colour_layout_init(&layout, ekey->link.loc_written,
-                                  ekey->link.size_32, ekey->link.colour_comps,
-                                  ekey->link.packed_colour);
-      NIR_PASS(_, nir, agx_nir_lower_to_per_sample);
-      NIR_PASS(_, nir, agx_nir_unroll_g17p_samples_layout,
-               ekey->nr_samples, &layout);
-      bool progress;
-      do {
-         progress = false;
-         NIR_PASS(progress, nir, nir_opt_constant_folding);
-         NIR_PASS(progress, nir, nir_opt_algebraic);
-         NIR_PASS(progress, nir, nir_opt_dce);
-      } while (progress);
-      NIR_PASS(_, nir, agx_nir_hoist_g17p_zs_writes);
-      NIR_PASS(_, nir, agx_nir_lower_g17p_tile_samples, ekey->nr_samples);
-   }
-   /* After unrolling, which would test once per sample. */
    if (tests_at_start) {
       nir_builder b = nir_builder_at(nir_before_impl(impl));
       nir_sample_mask_agx(&b, nir_imm_intN_t(&b, 0xff, 16),
@@ -14989,7 +14953,7 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
    key.fs.generated_blend = !shader->b.info.reads_tib;
    if (required)
       key.fs.inside_sample_loop = false;
-   key.fs.unrolled_samples = unrolled_samples;
+   key.fs.unrolled_samples = required;
    key.no_stop = false;
    key.secondary = false;
    if (uniform_blend) {
@@ -15003,8 +14967,7 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
    /* Not for an unrolled epilog that has conditional tile accesses, as in a
     * split program (hk_get_prolog_epilog_locked()). */
    key.g17p_emrt = required && ekey->native_spills &&
-                   !(unrolled_samples &&
-                     hk_g17p_has_conditional_tile_access(impl));
+                   !hk_g17p_has_conditional_tile_access(impl);
    if (shader->b.info.rodata.size_16 && shader->b.binary) {
       key.g17p_rodata_hint =
          (const uint16_t *)((const uint8_t *)shader->b.binary +
@@ -15042,11 +15005,10 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
       key.g17p_native_uniforms = true;
    }
 
-   /* A program unrolled here, or without a pixel release, must only use the
-    * main's resources and varyings; any other program must also follow the
-    * pixel protocol (hk_g17p_mono_part_refusal()). */
-   const bool layout_only =
-      inline_samples || (unrolled_samples && !releases_pixel);
+   /* A program without a pixel release must only use the main's resources and
+    * varyings; any other program must also follow the pixel protocol
+    * (hk_g17p_mono_part_refusal()). */
+   const bool layout_only = required && !releases_pixel;
    for (;;) {
       part = rzalloc(NULL, struct agx_shader_part);
       if (!part)

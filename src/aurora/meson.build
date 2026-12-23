@@ -463,7 +463,14 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     ['g15s', '4'], ['g16g', '4'], ['g17p', '4'], ['g17s', '4'], ['g17s', '8'],
   ]
     foreach format : ['RGBA32F', 'RGBA16F', 'RGBA8', 'RGBA32F and RG32F']
-      sample_shading_targets += [row + [format + ' targets']]
+      # Programs for eight samples take long to compile.
+      if row[1] == '8' and format in ['RGBA32F', 'RGBA16F']
+        foreach count : ['5', '6', '7', '8']
+          sample_shading_targets += [row + [count + ' ' + format + ' targets']]
+        endforeach
+      else
+        sample_shading_targets += [row + [format + ' targets']]
+      endif
     endforeach
   endforeach
   foreach row : sample_shading_targets

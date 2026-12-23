@@ -971,6 +971,34 @@ TEST(MRTTerminalTail, InlineEpilogInterleavesDepthAndColour)
    }
 }
 
+/* Of the chips with an unrolled epilog, only M5 has eight samples. It writes
+ * the depth of all samples ahead of all colour. */
+TEST(MRTTerminalTail, InlineEpilogOfEightSamples)
+{
+   enum { M5, M5_INTERLEAVED, AGX3B, G18G };
+   for (unsigned shape : {M5, M5_INTERLEAVED, AGX3B, G18G}) {
+      for (bool writes : {false, true}) {
+         SCOPED_TRACE(shape);
+         SCOPED_TRACE(writes);
+         TailFixture f;
+         f.key.fs.nr_samples = 8;
+         f.key.fs.unrolled_samples = true;
+         f.key.dev.encoding =
+            shape == AGX3B ? AGX_ISA_ENCODING_AGX3B : AGX_ISA_ENCODING_AGX3C;
+         f.key.dev.emit_agx3d = shape == G18G;
+         f.tail_depth();
+         if (shape == M5_INTERLEAVED) {
+            f.before_stop(AGX_OPCODE_ZS_EMIT_AGX3)->zs = 1;
+            f.before_stop(AGX_OPCODE_ST_TILE);
+         }
+         if (writes)
+            f.op(f.prefix, AGX_OPCODE_DEVICE_STORE);
+         EXPECT_EQ(agx_reconverged_mrt_tail(f.ctx),
+                   shape == M5 ? f.tail : nullptr);
+      }
+   }
+}
+
 /* An interlock of the main part waits for the pixel classes ahead of the tail.
  * The packer holds all of them from there. */
 TEST(MRTTerminalTail, InlineEpilogBehindAnInterlock)

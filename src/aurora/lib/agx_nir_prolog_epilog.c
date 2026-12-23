@@ -2459,8 +2459,6 @@ agx_nir_lower_g17p_sample_shading(nir_shader *nir,
  * epilog reads a register nothing wrote, and the single program reads an
  * undefined value.
  */
-#define AGX_EXPORT_HALFS 256
-
 bool
 agx_nir_inline_fs_epilog(nir_shader *nir, nir_shader *epilog)
 {
@@ -2469,9 +2467,9 @@ agx_nir_inline_fs_epilog(nir_shader *nir, nir_shader *epilog)
 
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
    nir_block *last = nir_impl_last_block(impl);
-   nir_scalar value[AGX_EXPORT_HALFS];
-   uint8_t width[AGX_EXPORT_HALFS] = {0};
-   bool written[AGX_EXPORT_HALFS] = {false};
+   nir_scalar value[AGX_G17P_MAX_SAMPLE_EXPORTS];
+   uint8_t width[AGX_G17P_MAX_SAMPLE_EXPORTS] = {0};
+   bool written[AGX_G17P_MAX_SAMPLE_EXPORTS] = {false};
 
    nir_foreach_block(block, impl) {
       nir_foreach_instr_safe(instr, block) {
@@ -2491,7 +2489,7 @@ agx_nir_inline_fs_epilog(nir_shader *nir, nir_shader *epilog)
          const unsigned step = v->bit_size / 16;
          for (unsigned c = 0; c < v->num_components; ++c) {
             const unsigned h = nir_intrinsic_base(intr) + c * step;
-            if (h + step > AGX_EXPORT_HALFS)
+            if (h + step > AGX_G17P_MAX_SAMPLE_EXPORTS)
                return false;
 
             for (unsigned i = 0; i < step; ++i) {
@@ -2539,7 +2537,7 @@ agx_nir_inline_fs_epilog(nir_shader *nir, nir_shader *epilog)
 
          for (unsigned c = 0; c < def->num_components; ++c) {
             const unsigned h = nir_intrinsic_base(intr) + c * step;
-            if (h + step > AGX_EXPORT_HALFS)
+            if (h + step > AGX_G17P_MAX_SAMPLE_EXPORTS)
                return false;
 
             if (width[h] == def->bit_size) {

@@ -18550,9 +18550,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
       const bool g17p_test_once =
          agx_chip_native_agx3(dev->dev.chip) && nir->info.fs.uses_sample_shading &&
          !nir->info.fs.early_fragment_tests;
-      /* M5 unrolls its sample-shaded mains the same way. A main too large
-       * to unroll here (inlined with its epilog at draw time) keeps the
-       * lowering before that unroll. */
+      /* M5 unrolls its sample-shaded mains the same way. */
       const bool m5_test_once =
          agx_chip_hal300_path(dev->dev.chip) && nir->info.fs.uses_sample_shading &&
          !nir->info.fs.early_fragment_tests;
@@ -18619,32 +18617,14 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
          if (!agx_nir_lower_g17p_sample_shading_file(
                 nir, &shader->info.fs.epilog_key, raster_samples, registers,
                 agx_chip_hal300_path(dev->dev.chip))) {
+            /* Unroll it all the same. The inline program is then what a split
+             * one would be, but for the registers between the two parts:
+             * discards, depth and colour keep their order. Colours that do not
+             * fit in the register file are spilled. */
             shader->info.fs.inline_sample_shading = true;
-            if (raster_samples <= 4) {
-               /* Unroll it all the same. The inline program is then what a
-                * split one would be, but for the registers between the two
-                * parts: discards, depth and colour keep their order. */
-               agx_nir_unroll_g17p_sample_shading(
-                  nir, &shader->info.fs.epilog_key, raster_samples);
-               shader->info.fs.inline_samples_unrolled = true;
-            } else {
-               /* The colours of eight samples would mostly be spilled. Keep
-                * one sample's NIR, lowered as before, and unroll it together
-                * with the epilog. */
-               if (m5_test_once) {
-                  NIR_PASS(_, nir, agx_nir_lower_sample_mask_deferred_m5, true);
-                  if (fold_tests) {
-                     bool folded = false;
-                     NIR_PASS(folded, nir, nir_shader_intrinsics_pass,
-                              hk_fold_tests_zs, nir_metadata_control_flow,
-                              NULL);
-                     shader->info.fs.static_tests = folded;
-                  }
-               }
-            }
+            agx_nir_unroll_g17p_sample_shading(
+               nir, &shader->info.fs.epilog_key, raster_samples);
          }
-         const bool unroll_at_link = shader->info.fs.inline_sample_shading &&
-                                     !shader->info.fs.inline_samples_unrolled;
 
          if (g17p_test_once) {
             /* The copies' one-hot sample masks, so that the lowering sees
@@ -18666,7 +18646,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
                         hk_fold_tests_zs, nir_metadata_control_flow, NULL);
                shader->info.fs.static_tests = folded;
             }
-         } else if (m5_test_once && !unroll_at_link) {
+         } else if (m5_test_once) {
             NIR_PASS(_, nir, nir_opt_constant_folding);
             /* As on G17P: kills go into the one testing update where they
              * can. */
@@ -18712,9 +18692,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
       if (agx_chip_g17_m5(dev->dev.chip) && native_samples == 1)
          NIR_PASS(_, nir, agx_nir_share_center_w, native_samples);
 
-      if (!shader->info.fs.inline_sample_shading ||
-          shader->info.fs.inline_samples_unrolled)
-         NIR_PASS(_, nir, agx_nir_lower_fs_active_samples_to_register);
+      NIR_PASS(_, nir, agx_nir_lower_fs_active_samples_to_register);
       /* G17P exposes the raster layer through the flat coefficient table.
        * SR28 is the compute grid-Z register and does not hold a fragment
        * layer on this generation. */
@@ -19181,18 +19159,13 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
          }
          /* This compile supplies resource metadata only. Command recording
           * requires the complete inline program before any draw can run. */
-         if (shader->info.fs.inline_samples_unrolled) {
-            const struct agx_fs_epilog_link_info *link =
-               &shader->info.fs.epilog_key;
-            struct agx_g17p_colour_layout layout;
-            agx_g17p_colour_layout_init(&layout, link->loc_written,
-                                        link->size_32, link->colour_comps,
-                                        link->packed_colour);
-            NIR_PASS(_, nir, agx_nir_fold_g17p_sample_exports,
-                     backend_key.fs.nr_samples, &layout);
-         } else {
-            NIR_PASS(_, nir, agx_nir_lower_g17p_1x_sample_shading);
-         }
+         const struct agx_fs_epilog_link_info *link =
+            &shader->info.fs.epilog_key;
+         struct agx_g17p_colour_layout layout;
+         agx_g17p_colour_layout_init(&layout, link->loc_written, link->size_32,
+                                     link->colour_comps, link->packed_colour);
+         NIR_PASS(_, nir, agx_nir_fold_g17p_sample_exports,
+                  backend_key.fs.nr_samples, &layout);
          backend_key.fs.inside_sample_loop = false;
       }
    }
