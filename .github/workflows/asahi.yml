@@ -157,6 +157,7 @@ jobs:
           manifest.write_text(json.dumps(data, indent=2) + "\n")
           PYTHON
           printf '%s\n' "$GITHUB_SHA" > "$stage/SOURCE_COMMIT"
+          cp build/src/aurora/vulkan/hk-vulkan-sparse-buffer-pages "$stage/"
           cp -a licenses "$stage/"
           cp docs/license.rst "$stage/LICENSE.rst"
           tar -C "$stage" -czf "$RUNNER_TEMP/mesa-edge-$GITHUB_SHA.tar.gz" .
@@ -170,6 +171,17 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 14
+
+      - name: Put the old range back
+        if: matrix.compiler == 'clang' && github.event_name == 'workflow_dispatch'
+        shell: bash
+        run: |
+          t="hk-g13g-sparse-guard hk-g15s-sparse-guard hk-g16g-sparse-guard hk-g17p-sparse-guard hk-g17s-sparse-guard"
+          one() { echo "=== $1"; ninja -C build src/aurora/vulkan/hk_sparse_guard_device_test | tail -3; meson test -C build --no-rebuild --print-errorlogs $t; echo "$1: rc $?"; }
+          set +e
+          one new
+          sed -i 's/align64(buffer->vk.size, AIL_PAGESIZE);$/align64(buffer->vk.size, alignment);/' src/aurora/vulkan/hk_buffer.c; git -c 'safe.directory=*' diff | head -20
+          one old; exit 0
 
       # PR caches are scoped to one merge ref and displace shared objects.
       - name: Save the tested default branch compiler cache
